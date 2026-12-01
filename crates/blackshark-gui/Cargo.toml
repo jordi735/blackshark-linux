@@ -13,9 +13,8 @@ blackshark-client = { path = "../blackshark-client" }
 anyhow = "1"
 slint = "1"
 zbus = { version = "6", default-features = false, features = ["tokio"] }
-tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread", "sync", "process"] }
+tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread", "sync", "process", "io-util", "time"] }
 serde_json = "1"
-futures-util = "0.3"
 
 [build-dependencies]
 slint-build = "1"

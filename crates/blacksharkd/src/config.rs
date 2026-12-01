@@ -1,7 +1,10 @@
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 /// Persisted user configuration.
 ///
@@ -39,21 +42,112 @@ pub fn config_path() -> Result<PathBuf> {
 }
 
 pub fn load() -> Result<Config> {
-    let path = config_path()?;
-    if !path.exists() {
-        return Ok(Config::default());
-    }
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    load_at(&config_path()?)
+}
+
+fn load_at(path: &Path) -> Result<Config> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()))
+        }
+    };
     toml::from_str(&text).context("failed to parse config.toml")
 }
 
 pub fn save(config: &Config) -> Result<()> {
-    let path = config_path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
+    save_at(&config_path()?, config)
+}
+
+fn save_at(path: &Path, config: &Config) -> Result<()> {
     let text = toml::to_string_pretty(config).context("failed to serialise config")?;
-    std::fs::write(&path, text).with_context(|| format!("failed to write {}", path.display()))
+    replace_file(path, |file| file.write_all(text.as_bytes()))
+        .with_context(|| format!("failed to save {}", path.display()))
+}
+
+fn replace_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<()> {
+    // Keep an existing config symlink so configurations managed elsewhere keep working.
+    let destination = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => fs::canonicalize(path)?,
+        Ok(_) => path.to_owned(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+    let directory = destination.parent().context("config path has no parent")?;
+    fs::create_dir_all(directory)?;
+
+    let mut temporary = NamedTempFile::new_in(directory)?;
+    match fs::metadata(&destination) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file(),
+                "configuration path is not a regular file"
+            );
+            // Respect an existing file's write permissions even when its directory is writable.
+            OpenOptions::new().write(true).open(&destination)?;
+            temporary
+                .as_file()
+                .set_permissions(metadata.permissions())?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    write(temporary.as_file_mut())?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(&destination)
+        .map_err(|error| error.error)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_write_preserves_the_previous_config() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.toml");
+        let original = b"sidetone = 5\nanc_enabled = true\n";
+        fs::write(&path, original)?;
+
+        let result = replace_file(&path, |temporary| {
+            temporary.write_all(b"sidetone = 9\n")?;
+            Err(io::Error::other("injected write failure"))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        assert!(load_at(&path)?.anc_enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn saving_updates_the_symlink_target_and_preserves_its_permissions() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("managed.toml");
+        let path = directory.path().join("config.toml");
+        fs::write(&target, b"sidetone = 5\n")?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640))?;
+        symlink(&target, &path)?;
+
+        save_at(
+            &path,
+            &Config {
+                sidetone: 9,
+                ..Config::default()
+            },
+        )?;
+
+        assert_eq!(fs::read_link(&path)?, target);
+        assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o640);
+        assert_eq!(load_at(&path)?.sidetone, 9);
+        Ok(())
+    }
 }

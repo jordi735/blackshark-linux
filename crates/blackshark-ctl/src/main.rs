@@ -1,9 +1,12 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use zbus::Connection;
 
-use blackshark_client::HeadsetProxy;
+use blackshark_client::{observe_headset, HeadsetProxy, HeadsetState};
+
+const DAEMON_UNREACHABLE: &str = "cannot reach blacksharkd on the session bus \
+                                 (is it running? systemctl --user status blacksharkd)";
 
 #[derive(Parser)]
 #[command(
@@ -46,7 +49,11 @@ enum Command {
         minutes: String,
     },
     /// Print full device status as JSON (useful for waybar / scripts)
-    Status,
+    Status {
+        /// Explicitly request JSON, the default status format
+        #[arg(long = "json")]
+        _json: bool,
+    },
     /// Subscribe to all device signals and print changes as they arrive
     Monitor,
 }
@@ -61,18 +68,28 @@ fn parse_bool(s: &str) -> Result<bool, String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let command = Cli::parse().command;
+    let is_status = matches!(command, Command::Status { .. });
+    let result = run(command).await;
+    if is_status {
+        result.context(DAEMON_UNREACHABLE)
+    } else {
+        result
+    }
+}
+
+async fn run(command: Command) -> Result<()> {
     let conn = Connection::session().await?;
+    if matches!(command, Command::Monitor) {
+        return cmd_monitor(&conn).await;
+    }
     let proxy = HeadsetProxy::new(&conn).await?;
 
-    // monitor doesn't need the headset to be connected — it just watches
-    if !matches!(cli.command, Command::Monitor) {
-        let connected = proxy.connected().await.map_err(|e| {
-            anyhow::anyhow!(
-                "cannot reach blacksharkd on the session bus (is it running? \
-                 systemctl --user status blacksharkd): {e}"
-            )
-        })?;
+    if !matches!(command, Command::Status { .. }) {
+        let connected = proxy
+            .connected()
+            .await
+            .map_err(|e| anyhow::anyhow!("{DAEMON_UNREACHABLE}: {e}"))?;
         if !connected {
             bail!(
                 "blacksharkd is running but the headset is not responding \
@@ -81,7 +98,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    match cli.command {
+    match command {
         Command::Eq { preset } => {
             proxy.set_eq(preset).await?;
             println!("EQ preset set to {preset}");
@@ -114,15 +131,15 @@ async fn main() -> Result<()> {
                 }
             );
         }
-        Command::Status => cmd_status(&proxy).await?,
-        Command::Monitor => cmd_monitor(&proxy).await?,
+        Command::Status { .. } => cmd_status(&proxy).await?,
+        Command::Monitor => unreachable!("monitor does not use a command proxy"),
     }
 
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// status --json
+// status
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
@@ -146,7 +163,15 @@ async fn cmd_status(proxy: &HeadsetProxy<'_>) -> Result<()> {
         anc_enabled: proxy.anc_enabled().await?,
         anc_level: proxy.anc_level().await?,
         power_savings_minutes: proxy.power_savings_minutes().await?,
-        firmware_version: proxy.firmware_version().await?,
+        firmware_version: match proxy.firmware_version().await {
+            // The v0.1.7 release predates the FirmwareVersion property.
+            Err(zbus::Error::FDO(error))
+                if matches!(*error, zbus::fdo::Error::UnknownProperty(_)) =>
+            {
+                String::new()
+            }
+            result => result?,
+        },
     };
     println!("{}", serde_json::to_string_pretty(&status)?);
     Ok(())
@@ -156,42 +181,81 @@ async fn cmd_status(proxy: &HeadsetProxy<'_>) -> Result<()> {
 // monitor
 // ---------------------------------------------------------------------------
 
-async fn cmd_monitor(proxy: &HeadsetProxy<'_>) -> Result<()> {
-    use futures_util::StreamExt;
-
+async fn cmd_monitor(connection: &Connection) -> Result<()> {
+    let mut observer = observe_headset(connection).await?;
     eprintln!("monitoring — press Ctrl+C to stop");
 
-    // Print current state first so there's always a baseline.
-    if proxy.connected().await? {
-        let (pct, charging) = proxy.get_battery().await?;
-        println!(
-            "connected  battery={}% charging={} sidetone={}",
-            pct,
-            charging,
-            proxy.sidetone().await?
-        );
-    } else {
-        println!("disconnected");
+    let mut previous: Option<HeadsetState> = None;
+    while let Some(update) = observer.next().await {
+        let current = update?;
+        if let Some(old) = previous.as_ref().filter(|old| old.owner == current.owner) {
+            if old.connected != current.connected {
+                println!("connected_changed  connected={}", current.connected);
+            }
+            if current.connected
+                && (!old.connected
+                    || old.battery_percentage != current.battery_percentage
+                    || old.charging != current.charging)
+            {
+                println!(
+                    "battery_changed  percentage={}  charging={}",
+                    current.battery_percentage, current.charging
+                );
+            }
+            if old.sidetone != current.sidetone {
+                println!("sidetone_changed  sidetone={}", current.sidetone);
+            }
+        } else if current.connected {
+            println!(
+                "connected  battery={}% charging={} sidetone={}",
+                current.battery_percentage, current.charging, current.sidetone
+            );
+        } else {
+            println!("disconnected");
+        }
+        previous = Some(current);
+    }
+    bail!("monitor lost its session bus connection")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_accepts_the_explicit_json_flag() {
+        let default = Cli::try_parse_from(["blackshark-ctl", "status"]).unwrap();
+        let explicit = Cli::try_parse_from(["blackshark-ctl", "status", "--json"]).unwrap();
+
+        assert!(matches!(default.command, Command::Status { _json: false }));
+        assert!(matches!(explicit.command, Command::Status { _json: true }));
     }
 
-    let mut battery_stream = proxy.receive_battery_changed().await?;
-    let mut connected_stream = proxy.receive_connected_changed().await;
-    let mut sidetone_stream = proxy.receive_sidetone_changed().await;
+    #[test]
+    fn disconnected_status_keeps_the_json_schema() {
+        let status = Status {
+            connected: false,
+            battery_percentage: 0,
+            eq_preset: 0,
+            sidetone: 0,
+            anc_enabled: false,
+            anc_level: 1,
+            power_savings_minutes: 0,
+            firmware_version: String::new(),
+        };
 
-    loop {
-        tokio::select! {
-            Some(sig) = battery_stream.next() => {
-                let args = sig.args()?;
-                println!("battery_changed  percentage={}  charging={}", args.percentage, args.charging);
-            }
-            Some(change) = connected_stream.next() => {
-                let val = change.get().await?;
-                println!("connected_changed  connected={val}");
-            }
-            Some(change) = sidetone_stream.next() => {
-                let val = change.get().await?;
-                println!("sidetone_changed  sidetone={val}");
-            }
-        }
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            serde_json::json!({
+                "connected": false,
+                "battery_percentage": 0,
+                "eq_preset": 0,
+                "sidetone": 0,
+                "anc_enabled": false,
+                "anc_level": 1,
+                "power_savings_minutes": 0,
+                "firmware_version": "",
+            })
+        );
     }
 }

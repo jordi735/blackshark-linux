@@ -1,27 +1,28 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use tokio::sync::{mpsc, oneshot, watch};
 use zbus::interface;
 
-use crate::config::Config;
 use crate::hid_actor::{BatteryState, HidCommand};
 use crate::state::SharedState;
 
 pub struct HeadsetInterface {
     cmd_tx: mpsc::Sender<HidCommand>,
     state_rx: watch::Receiver<SharedState>,
-    config_tx: watch::Sender<Config>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl HeadsetInterface {
     pub fn new(
         cmd_tx: mpsc::Sender<HidCommand>,
         state_rx: watch::Receiver<SharedState>,
-        _state_tx: watch::Sender<SharedState>,
-        config_tx: watch::Sender<Config>,
+        stopping: Arc<AtomicBool>,
     ) -> Self {
         Self {
             cmd_tx,
             state_rx,
-            config_tx,
+            stopping,
         }
     }
 
@@ -30,18 +31,25 @@ impl HeadsetInterface {
         cmd: HidCommand,
         rx: oneshot::Receiver<anyhow::Result<T>>,
     ) -> zbus::fdo::Result<T> {
-        self.cmd_tx
-            .send(cmd)
-            .await
-            .map_err(|_| zbus::fdo::Error::Failed("daemon shutting down".into()))?;
+        let stopping = || self.stopping.load(Ordering::Acquire);
+        let stopped = || zbus::fdo::Error::Failed("daemon shutting down".into());
+        if stopping() {
+            return Err(stopped());
+        }
+        let permit = self.cmd_tx.reserve().await.map_err(|_| stopped())?;
+        if stopping() {
+            return Err(stopped());
+        }
+        permit.send(cmd);
         rx.await
-            .map_err(|_| zbus::fdo::Error::Failed("HID actor died".into()))?
+            .map_err(|_| {
+                if stopping() {
+                    stopped()
+                } else {
+                    zbus::fdo::Error::Failed("HID actor died".into())
+                }
+            })?
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
-    }
-
-    /// Update one field in the config and trigger a debounced save + apply.
-    fn update_config<F: FnOnce(&mut Config)>(&self, f: F) {
-        self.config_tx.send_modify(f);
     }
 }
 
@@ -54,9 +62,7 @@ impl HeadsetInterface {
         }
         let (tx, rx) = oneshot::channel();
         self.send_cmd(HidCommand::SetSidetone { level, reply: tx }, rx)
-            .await?;
-        self.update_config(|c| c.sidetone = level);
-        Ok(())
+            .await
     }
 
     /// Set Active Noise Cancellation. level = 1–4.
@@ -73,12 +79,7 @@ impl HeadsetInterface {
             },
             rx,
         )
-        .await?;
-        self.update_config(|c| {
-            c.anc_enabled = enabled;
-            c.anc_level = level;
-        });
-        Ok(())
+        .await
     }
 
     /// Set EQ preset (0–8). Preset 0 = flat.
@@ -88,9 +89,7 @@ impl HeadsetInterface {
         }
         let (tx, rx) = oneshot::channel();
         self.send_cmd(HidCommand::SetEq { preset, reply: tx }, rx)
-            .await?;
-        self.update_config(|c| c.eq_preset = preset);
-        Ok(())
+            .await
     }
 
     /// Set power savings timeout. minutes = 0 (off), 15, 30, 45, or 60.
@@ -102,9 +101,7 @@ impl HeadsetInterface {
         }
         let (tx, rx) = oneshot::channel();
         self.send_cmd(HidCommand::SetPowerSavings { minutes, reply: tx }, rx)
-            .await?;
-        self.update_config(|c| c.power_savings_minutes = minutes);
-        Ok(())
+            .await
     }
 
     /// Returns (percentage, charging).
@@ -126,6 +123,12 @@ impl HeadsetInterface {
     #[zbus(property)]
     async fn battery_percentage(&self) -> u8 {
         self.state_rx.borrow().battery_pct
+    }
+
+    /// Charging state from the most recent battery sample.
+    #[zbus(property)]
+    async fn charging(&self) -> bool {
+        self.state_rx.borrow().charging
     }
 
     /// Cached sidetone level (0–15).
@@ -160,7 +163,7 @@ impl HeadsetInterface {
         self.state_rx.borrow().firmware_version.clone()
     }
 
-    /// Emitted when the battery level changes.
+    /// Emitted on connection and when battery percentage or charging changes.
     #[zbus(signal)]
     pub async fn battery_changed(
         emitter: &zbus::object_server::SignalEmitter<'_>,

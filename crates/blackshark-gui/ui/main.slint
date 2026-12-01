@@ -51,13 +51,20 @@ component TabButton inherits Rectangle {
 // Device tab
 // ---------------------------------------------------------------------------
 
+component SettingError inherits Text {
+    color: #f44336;
+    wrap: word-wrap;
+}
+
 component DeviceTab inherits ScrollView {
     in property <bool>       connected;
+    in property <bool>       daemon-reachable;
     in property <int>        battery-pct;
     in property <bool>       charging;
     in-out property <bool>   anc-enabled;
-    in property <int>        anc-level;
-    in property <int>        power-savings;
+    in-out property <float>  anc-level;
+    in-out property <int>    power-savings-index;
+    in property <string>     setting-error;
 
     callback set-anc(bool, int);
     callback set-power-savings(int);
@@ -68,6 +75,8 @@ component DeviceTab inherits ScrollView {
     spacing: 16px;
     alignment: start;
 
+    if setting-error != "": SettingError { text: setting-error; }
+
     // Connection + battery
     GroupBox {
         title: "Status";
@@ -76,7 +85,7 @@ component DeviceTab inherits ScrollView {
             HorizontalBox {
                 Text { text: "Connection:"; color: Palette.foreground; font-weight: 600; }
                 Text {
-                    text: connected ? "Connected" : "Disconnected";
+                    text: connected ? "Connected" : daemon-reachable ? "Disconnected" : "Daemon unavailable";
                     color: connected ? #4caf50 : #f44336;
                 }
             }
@@ -104,7 +113,7 @@ component DeviceTab inherits ScrollView {
                 Text { text: "Active Noise Cancellation"; color: Palette.foreground; vertical-alignment: center; }
                 Switch {
                     checked <=> anc-enabled;
-                    toggled => { set-anc(self.checked, anc-level); }
+                    toggled => { set-anc(self.checked, round(anc-level)); }
                 }
             }
             if anc-enabled: HorizontalBox {
@@ -112,12 +121,12 @@ component DeviceTab inherits ScrollView {
                 Slider {
                     minimum: 1;
                     maximum: 4;
-                    value: anc-level;
+                    value <=> anc-level;
                     step: 1;
                     changed(v) => { set-anc(true, round(v)); }
                     width: 150px;
                 }
-                Text { text: anc-level; color: Palette.foreground; }
+                Text { text: round(anc-level); color: Palette.foreground; }
             }
         }
     }
@@ -129,19 +138,9 @@ component DeviceTab inherits ScrollView {
             Text { text: "Auto-shutoff:"; color: Palette.foreground; vertical-alignment: center; }
             ComboBox {
                 model: ["Off", "15 min", "30 min", "45 min", "60 min"];
-                current-index: {
-                    power-savings == 0  ? 0 :
-                    power-savings == 15 ? 1 :
-                    power-savings == 30 ? 2 :
-                    power-savings == 45 ? 3 : 4
-                };
+                current-index <=> power-savings-index;
                 selected(s) => {
-                    set-power-savings(
-                        self.current-index == 0 ? 0  :
-                        self.current-index == 1 ? 15 :
-                        self.current-index == 2 ? 30 :
-                        self.current-index == 3 ? 45 : 60
-                    );
+                    set-power-savings(self.current-index * 15);
                 }
             }
         }
@@ -156,17 +155,18 @@ component DeviceTab inherits ScrollView {
 
 component MicTab inherits ScrollView {
     in property <bool> connected;
-    in property <int>  sidetone;
+    in-out property <float> sidetone;
+    in property <string> setting-error;
 
     callback set-sidetone(int);
-
-    property <int> live-sidetone: sidetone;
 
     VerticalBox {
     width: parent.viewport-width;
     padding: 24px;
     spacing: 16px;
     alignment: start;
+
+    if setting-error != "": SettingError { text: setting-error; }
 
     GroupBox {
         title: "Sidetone";
@@ -184,15 +184,12 @@ component MicTab inherits ScrollView {
                     enabled: connected;
                     minimum: 0;
                     maximum: 15;
-                    value: sidetone;
-                    changed(v) => {
-                        live-sidetone = round(v);
-                        set-sidetone(round(v));
-                    }
+                    value <=> sidetone;
+                    changed(v) => { set-sidetone(round(v)); }
                     horizontal-stretch: 1;
                 }
                 Text { text: "15"; color: Palette.foreground; }
-                Text { text: live-sidetone; color: Palette.accent-background; font-weight: 700; min-width: 24px; }
+                Text { text: round(sidetone); color: Palette.accent-background; font-weight: 700; min-width: 24px; }
             }
         }
     }
@@ -207,6 +204,7 @@ component MicTab inherits ScrollView {
 component AudioTab inherits ScrollView {
     in property <bool> connected;
     in property <int>  eq-preset;
+    in property <string> setting-error;
     callback set-eq(int);
 
     VerticalBox {
@@ -214,6 +212,8 @@ component AudioTab inherits ScrollView {
     padding: 24px;
     spacing: 16px;
     alignment: start;
+
+    if setting-error != "": SettingError { text: setting-error; }
 
     GroupBox {
         title: "EQ Preset";
@@ -230,12 +230,12 @@ component AudioTab inherits ScrollView {
                 for name[i] in ["Default", "Game", "Movie", "Music", "CS2"]: Button {
                     text: name;
                     enabled: connected;
-                    primary: eq-preset == i;
+                    primary: connected && eq-preset == i;
                     clicked => { set-eq(i); }
                 }
             }
 
-            Text {
+            if connected: Text {
                 text: {
                     eq-preset == 0 ? "Default — flat, no EQ applied" :
                     eq-preset == 1 ? "Game — bass and mid boost for immersive game audio" :
@@ -259,8 +259,9 @@ component AudioTab inherits ScrollView {
 // ---------------------------------------------------------------------------
 
 component RoutingTab inherits ScrollView {
-    in property <bool>           connected;
     in property <bool>           pipewire-enabled;
+    in property <bool>           sinks-active;
+    in property <string>         routing-error;
     in property <[SinkInputRow]> streams;
     in property <[RouteRule]>    rules;
     in property <int>            game-chat-mix;
@@ -294,7 +295,7 @@ component RoutingTab inherits ScrollView {
     }
 
     // Game / Chat mix
-    if pipewire-enabled && connected: GroupBox {
+    if pipewire-enabled && sinks-active: GroupBox {
         title: "Game / Chat Mix";
         VerticalBox {
             spacing: 8px;
@@ -320,6 +321,17 @@ component RoutingTab inherits ScrollView {
         }
     }
 
+    if pipewire-enabled && !sinks-active: Text {
+        text: "Game and chat routing is inactive.";
+        color: Palette.foreground;
+    }
+
+    if routing-error != "": Text {
+        text: routing-error;
+        color: #f44336;
+        wrap: word-wrap;
+    }
+
     // Active streams
     if pipewire-enabled: GroupBox {
         title: "Active Audio Streams";
@@ -327,7 +339,7 @@ component RoutingTab inherits ScrollView {
             spacing: 8px;
             HorizontalBox {
                 Text {
-                    text: "Route each playing app to a sink. Rules are saved automatically.";
+                    text: "Route each playing app to a sink for this session.";
                     color: Palette.foreground;
                     font-size: 11px;
                     vertical-alignment: center;
@@ -336,11 +348,12 @@ component RoutingTab inherits ScrollView {
                 }
                 Button {
                     text: "Refresh";
+                    enabled: sinks-active;
                     clicked => { root.refresh(); }
                 }
             }
-            if streams.length == 0: Text {
-                text: connected ? "No audio streams active." : "Headset not connected.";
+            if sinks-active && streams.length == 0: Text {
+                text: "No audio streams active.";
                 color: Palette.foreground;
                 font-size: 12px;
             }
@@ -356,19 +369,19 @@ component RoutingTab inherits ScrollView {
                 Button {
                     text: "Game";
                     primary: stream.route == "game";
-                    enabled: connected;
+                    enabled: sinks-active;
                     clicked => { set-route(stream.id, "game"); }
                 }
                 Button {
                     text: "Chat";
                     primary: stream.route == "chat";
-                    enabled: connected;
+                    enabled: sinks-active;
                     clicked => { set-route(stream.id, "chat"); }
                 }
                 Button {
                     text: "Default";
                     primary: stream.route == "";
-                    enabled: connected;
+                    enabled: sinks-active;
                     clicked => { set-route(stream.id, ""); }
                 }
             }
@@ -377,11 +390,11 @@ component RoutingTab inherits ScrollView {
 
     // Saved rules
     if pipewire-enabled: GroupBox {
-        title: "Saved Rules";
+        title: "Session Rules";
         VerticalBox {
             spacing: 6px;
             if rules.length == 0: Text {
-                text: "No rules saved yet. Assign a stream above to create one.";
+                text: "Assign a stream above to create a rule for this session.";
                 color: Palette.foreground;
                 font-size: 11px;
             }
@@ -418,7 +431,11 @@ component RoutingTab inherits ScrollView {
 
 component AdvancedTab inherits ScrollView {
     in property <bool>                    sinks-active;
+    in property <string>                  routing-error;
     in property <string>                  daemon-status;  // "active", "inactive", "failed", ...
+    in property <bool>                    daemon-reachable;
+    in property <bool>                    daemon-service-available;
+    in property <string>                  daemon-service-error;
     in property <[LogLine]>               log-lines;
     in-out property <bool>                pipewire-enabled;
     in property <string>                  app-version;
@@ -458,12 +475,20 @@ component AdvancedTab inherits ScrollView {
     }
 
     GroupBox {
-        title: "Daemon (blacksharkd)";
+        title: "Daemon";
         VerticalBox {
             spacing: 12px;
             HorizontalBox {
                 spacing: 8px;
-                Text { text: "Status:"; font-weight: 600; color: Palette.foreground; }
+                Text { text: "Daemon connection:"; font-weight: 600; color: Palette.foreground; }
+                Text {
+                    text: daemon-reachable ? "Reachable" : "Unavailable";
+                    color: daemon-reachable ? #4caf50 : #888888;
+                }
+            }
+            HorizontalBox {
+                spacing: 8px;
+                Text { text: "Installed user service:"; font-weight: 600; color: Palette.foreground; }
                 Text {
                     text: daemon-status;
                     color: daemon-status == "active" ? #4caf50
@@ -476,20 +501,28 @@ component AdvancedTab inherits ScrollView {
                 alignment: start;
                 Button {
                     text: "Start";
-                    enabled: daemon-status != "active";
+                    enabled: daemon-service-available && !daemon-reachable && daemon-status != "active";
                     clicked => { start-daemon(); }
                 }
                 Button {
                     text: "Stop";
-                    enabled: daemon-status == "active";
+                    enabled: daemon-service-available && daemon-status == "active";
                     clicked => { stop-daemon(); }
                 }
                 Button {
                     text: "Restart";
+                    enabled: daemon-service-available && (daemon-status == "active" || !daemon-reachable);
                     clicked => { restart-daemon(); }
                 }
             }
+            if daemon-service-error != "": SettingError { text: daemon-service-error; }
         }
+    }
+
+    if routing-error != "": Text {
+        text: routing-error;
+        color: #f44336;
+        wrap: word-wrap;
     }
 
     if pipewire-enabled: GroupBox {
@@ -525,7 +558,7 @@ component AdvancedTab inherits ScrollView {
     }
 
     GroupBox {
-        title: "Daemon Logs (newest first)";
+        title: "Installed Daemon Logs (newest first)";
         ListView {
             height: 300px;
             for line in log-lines: Text {
@@ -566,19 +599,24 @@ export component MainWindow inherits Window {
     // State
     in-out property <int>  active-tab: 0;
     in property <bool>       connected;
+    in property <bool>       daemon-reachable;
     in property <int>        battery-pct;
     in property <bool>       charging;
     in property <int>        eq-preset;
     in property <int>        game-chat-mix;
-    in property <int>        sidetone;
+    in-out property <float>  sidetone;
     in-out property <bool>   anc-enabled;
-    in property <int>        anc-level;
-    in property <int>        power-savings;
+    in-out property <float>  anc-level;
+    in-out property <int>    power-savings-index;
+    in property <string>     setting-error;
 
     in property <[SinkInputRow]> streams;
     in property <[RouteRule]>   rules;
     in property <bool>        sinks-active;
-    in property <string>      daemon-status;
+    in property <string>      routing-error;
+    in property <string>      daemon-status: "Unknown";
+    in property <bool>        daemon-service-available;
+    in property <string>      daemon-service-error;
     in property <[LogLine]>   log-lines;
     in-out property <bool>    pipewire-enabled;
     in property <string>      app-version;
@@ -598,6 +636,7 @@ export component MainWindow inherits Window {
     callback stop-daemon();
     callback restart-daemon();
     callback toggle-pipewire(bool);
+    callback show-daemon-logs();
 
     HorizontalBox {
         padding: 0;
@@ -629,7 +668,7 @@ export component MainWindow inherits Window {
                 TabButton { label: "Audio";      active: active-tab == 1; clicked => { active-tab = 1; } }
                 TabButton { label: "Mic";        active: active-tab == 2; clicked => { active-tab = 2; } }
                 TabButton { label: "Routing";    active: active-tab == 3; clicked => { active-tab = 3; } }
-                TabButton { label: "Advanced";   active: active-tab == 4; clicked => { active-tab = 4; } }
+                TabButton { label: "Advanced";   active: active-tab == 4; clicked => { active-tab = 4; show-daemon-logs(); } }
 
                 Rectangle { vertical-stretch: 1; }
             }
@@ -641,11 +680,13 @@ export component MainWindow inherits Window {
         // Content
         if active-tab == 0: DeviceTab {
             connected:     connected;
+            daemon-reachable: daemon-reachable;
             battery-pct:   battery-pct;
             charging:      charging;
             anc-enabled <=> anc-enabled;
-            anc-level:     anc-level;
-            power-savings: power-savings;
+            anc-level <=> anc-level;
+            power-savings-index <=> power-savings-index;
+            setting-error: setting-error;
             set-anc(e, l)    => { set-anc(e, l); }
             set-power-savings(m) => { set-power-savings(m); }
             horizontal-stretch: 1;
@@ -653,21 +694,24 @@ export component MainWindow inherits Window {
         if active-tab == 1: AudioTab {
             connected: connected;
             eq-preset: eq-preset;
+            setting-error: setting-error;
             set-eq(p) => { set-eq(p); }
             horizontal-stretch: 1;
         }
         if active-tab == 2: MicTab {
             connected: connected;
-            sidetone:  sidetone;
+            sidetone <=> sidetone;
+            setting-error: setting-error;
             set-sidetone(v) => { set-sidetone(v); }
             horizontal-stretch: 1;
         }
         if active-tab == 3: RoutingTab {
-            connected:        connected;
             streams:          streams;
             rules:            rules;
             game-chat-mix:    game-chat-mix;
             pipewire-enabled: pipewire-enabled;
+            sinks-active:     sinks-active;
+            routing-error:    routing-error;
             set-route(id, r)       => { set-route(id, r); }
             remove-rule(name)      => { remove-rule(name); }
             refresh()              => { refresh-streams(); }
@@ -676,7 +720,11 @@ export component MainWindow inherits Window {
         }
         if active-tab == 4: AdvancedTab {
             sinks-active:     sinks-active;
+            routing-error:    routing-error;
             daemon-status:    daemon-status;
+            daemon-reachable: daemon-reachable;
+            daemon-service-available: daemon-service-available;
+            daemon-service-error: daemon-service-error;
             log-lines:        log-lines;
             pipewire-enabled <=> pipewire-enabled;
             app-version:      app-version;

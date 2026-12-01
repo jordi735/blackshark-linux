@@ -1,14 +1,18 @@
-/// Display names for EQ presets 0–8, matching the Synapse preset order.
+mod observer;
+
+pub use observer::{headset_proxy_for_owner, observe_headset, HeadsetObserver, HeadsetState};
+
+/// Display names for EQ presets 0–8. The last four slots use the flat curve.
 pub const EQ_PRESET_NAMES: [&str; 9] = [
     "Default",
     "Game",
     "Movie",
     "Music",
     "Counter-Strike 2",
-    "Valorant",
-    "Fortnite",
-    "Call of Duty",
-    "Apex Legends",
+    "Flat (preset 5)",
+    "Flat (preset 6)",
+    "Flat (preset 7)",
+    "Flat (preset 8)",
 ];
 
 /// Typed D-Bus proxy for the blacksharkd Headset interface.
@@ -44,6 +48,10 @@ pub trait Headset {
     #[zbus(property)]
     fn battery_percentage(&self) -> zbus::Result<u8>;
 
+    /// Cached charging state.
+    #[zbus(property)]
+    fn charging(&self) -> zbus::Result<bool>;
+
     /// Cached sidetone level (0–15).
     #[zbus(property)]
     fn sidetone(&self) -> zbus::Result<u8>;
@@ -64,7 +72,7 @@ pub trait Headset {
     #[zbus(property)]
     fn firmware_version(&self) -> zbus::Result<String>;
 
-    /// Emitted when the battery level changes.
+    /// Emitted when the battery level or charging state changes, or the headset connects.
     #[zbus(signal)]
     fn battery_changed(&self, percentage: u8, charging: bool) -> zbus::Result<()>;
 }

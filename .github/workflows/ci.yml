@@ -36,16 +36,25 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig-dev libxkbcommon-dev libdbus-1-dev libudev-dev pkg-config
+          sudo apt-get install -y dbus-daemon libfontconfig-dev libxkbcommon-dev libdbus-1-dev libudev-dev pkg-config
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features
+        run: cargo clippy --locked --workspace --all-targets --all-features
 
       - name: Build
-        run: cargo build --all
+        run: cargo build --locked --workspace
+
+      - name: Check standalone binaries
+        run: |
+          for bin in blacksharkd blackshark-ctl blackshark-tray blackshark-gui; do
+            cargo check --locked -p "$bin"
+          done
 
       - name: Test
-        run: cargo test --all
+        run: cargo test --locked --workspace
+
+      - name: Test packaging scripts in isolated fixtures
+        run: python3 tests/packaging.py

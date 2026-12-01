@@ -1,8 +1,6 @@
 # cargo-release workspace configuration
-# Usage: cargo release patch   (0.1.4 → 0.1.5)
-#        cargo release minor   (0.1.4 → 0.2.0)
-#        cargo release major   (0.1.4 → 1.0.0)
-# Add --execute to actually apply (dry-run by default).
+# Preview a release with cargo release patch, cargo release minor, or cargo release major.
+# Add --execute to apply the version bump after reviewing the dry run.
 
 # Don't publish to crates.io
 publish = false

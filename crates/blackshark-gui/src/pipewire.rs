@@ -1,240 +1,535 @@
-use anyhow::{Context, Result};
+use std::collections::BTreeMap;
+use std::process::Output;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde_json::Value;
 use tokio::process::Command;
+use tokio::time::{sleep, timeout};
 
-// ---------------------------------------------------------------------------
-// Sink-input enumeration and routing
-// ---------------------------------------------------------------------------
+const GAME_SINK: &str = "blackshark-game";
+const CHAT_SINK: &str = "blackshark-chat";
+const OWNER_PROPERTY: &str = "blackshark.routing_owner";
+const PACTL_TIMEOUT: Duration = Duration::from_secs(3);
+const CLEANUP_ATTEMPTS: usize = 4;
+const CLEANUP_RETRY: Duration = Duration::from_millis(150);
 
-/// A running audio stream and its current routing.
-#[derive(Debug, Clone)]
+pub enum RoutingRequest {
+    SetEnabled(bool),
+    SetMix(u8),
+    SetRoute(u32, String),
+    RemoveRule(String),
+    Refresh,
+    TearDown,
+    Rebuild,
+    HeadsetConnection(bool),
+}
+
+#[derive(Clone)]
 pub struct SinkInput {
     pub id: u32,
-    /// Human-readable application name.
     pub app_name: String,
-    /// "game", "chat", or "" for anything else.
-    pub route: String,
+    pub route: &'static str,
 }
 
-/// List all non-loopback audio streams currently playing.
-pub async fn list_sink_inputs() -> Vec<SinkInput> {
-    let sink_map = build_sink_name_map().await;
+pub struct Routing {
+    pub mix: u8,
+    pub streams: Vec<SinkInput>,
+    pub rules: BTreeMap<String, String>,
+    enabled: bool,
+    graph: Option<Graph>,
+    pending_cleanup: Option<OwnedModules>,
+    stopping: Arc<AtomicBool>,
+}
 
-    let output = match Command::new("pactl")
-        .args(["--format=json", "list", "sink-inputs"])
-        .output()
-        .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("pactl list sink-inputs failed: {e}");
-            return vec![];
+struct Graph {
+    target: String,
+    modules: OwnedModules,
+}
+
+struct OwnedModules {
+    tag: String,
+    unconfirmed: Option<Part>,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Part {
+    GameSink,
+    GameLoopback,
+    ChatSink,
+    ChatLoopback,
+}
+
+const PARTS: [Part; 4] = [
+    Part::GameSink,
+    Part::GameLoopback,
+    Part::ChatSink,
+    Part::ChatLoopback,
+];
+
+impl Part {
+    fn sink(self) -> &'static str {
+        match self {
+            Self::GameSink | Self::GameLoopback => GAME_SINK,
+            Self::ChatSink | Self::ChatLoopback => CHAT_SINK,
         }
-    };
-
-    let json: serde_json::Value = match serde_json::from_slice(&output.stdout) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("failed to parse sink-inputs JSON: {e}");
-            return vec![];
-        }
-    };
-
-    let Some(entries) = json.as_array() else {
-        return vec![];
-    };
-
-    let mut result = Vec::new();
-    for entry in entries {
-        if entry["client"].is_null() {
-            continue;
-        }
-
-        let id = match entry["index"].as_u64() {
-            Some(v) => v as u32,
-            None => continue,
-        };
-
-        let props = &entry["properties"];
-        let app_name = props["application.process.binary"]
-            .as_str()
-            .or_else(|| props["application.name"].as_str())
-            .unwrap_or("Unknown")
-            .to_owned();
-
-        let sink_index = entry["sink"].as_u64().unwrap_or(0) as u32;
-        let sink_name = sink_map.get(&sink_index).map(|s| s.as_str()).unwrap_or("");
-        let route = if sink_name == "blackshark-game" {
-            "game".to_owned()
-        } else if sink_name == "blackshark-chat" {
-            "chat".to_owned()
-        } else {
-            String::new()
-        };
-
-        result.push(SinkInput {
-            id,
-            app_name,
-            route,
-        });
     }
 
-    result
-}
-
-/// Move a sink-input to the given sink name.
-pub async fn move_sink_input(id: u32, sink_name: &str) {
-    let status = Command::new("pactl")
-        .args(["move-sink-input", &id.to_string(), sink_name])
-        .status()
-        .await;
-    if let Err(e) = status {
-        eprintln!("pactl move-sink-input {id} {sink_name} failed: {e}");
+    fn module_name(self) -> &'static str {
+        match self {
+            Self::GameSink | Self::ChatSink => "module-null-sink",
+            Self::GameLoopback | Self::ChatLoopback => "module-loopback",
+        }
     }
-}
 
-async fn build_sink_name_map() -> std::collections::HashMap<u32, String> {
-    let mut map = std::collections::HashMap::new();
-    let output = match Command::new("pactl")
-        .args(["list", "short", "sinks"])
-        .output()
-        .await
-    {
-        Ok(o) => o,
-        Err(_) => return map,
-    };
-    let stdout = String::from_utf8(output.stdout).unwrap_or_default();
-    for line in stdout.lines() {
-        let mut parts = line.split_whitespace();
-        if let (Some(idx), Some(name)) = (parts.next(), parts.next()) {
-            if let Ok(idx) = idx.parse::<u32>() {
-                map.insert(idx, name.to_owned());
+    fn module_key(self) -> String {
+        match self {
+            Self::GameSink | Self::ChatSink => format!("sink_name={}", self.sink()),
+            Self::GameLoopback | Self::ChatLoopback => format!("source={}.monitor", self.sink()),
+        }
+    }
+
+    fn owns(self, module: &Value, tag: &str) -> bool {
+        module["name"].as_str() == Some(self.module_name())
+            && module["argument"].as_str().is_some_and(|args| {
+                let matches_arg = |needle: &str| {
+                    args.split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                        .any(|arg| arg == needle)
+                };
+                matches_arg(&self.module_key()) && matches_arg(&format!("{OWNER_PROPERTY}={tag}"))
+            })
+    }
+
+    async fn load(self, target: &str, owned: &mut OwnedModules) -> Result<()> {
+        let key = self.module_key();
+        let marker = format!("{OWNER_PROPERTY}={}", owned.tag);
+        let mut args = vec!["load-module", self.module_name(), &key];
+        let properties;
+        let sink;
+        match self {
+            Self::GameSink | Self::ChatSink => {
+                let description = if self == Self::GameSink {
+                    "BlackShark-Game"
+                } else {
+                    "BlackShark-Chat"
+                };
+                properties =
+                    format!("sink_properties=\"device.description={description} {marker}\"");
+                args.push(&properties);
+            }
+            Self::GameLoopback | Self::ChatLoopback => {
+                sink = format!("sink={target}");
+                properties = format!("sink_input_properties=\"{marker}\"");
+                args.extend([sink.as_str(), properties.as_str(), "latency_msec=1"]);
             }
         }
+
+        // A timeout or unusable reply can hide a module the server already created.
+        owned.unconfirmed = Some(self);
+        let output = pactl_output(&args).await?;
+        if !output.status.success() {
+            owned.unconfirmed = None;
+            return check_status(&args, output).map(|_| ());
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u32>()
+            .with_context(|| {
+                format!(
+                    "pactl returned no usable module ID for {}",
+                    self.module_name()
+                )
+            })?;
+        owned.unconfirmed = None;
+        Ok(())
     }
-    map
 }
 
-/// Create a null sink and return its pactl module ID.
-pub async fn load_null_sink(name: &str, desc: &str) -> Result<u32> {
-    let output = Command::new("pactl")
-        .args([
-            "load-module",
-            "module-null-sink",
-            &format!("sink_name={name}"),
-            &format!("sink_properties=device.description={desc}"),
-        ])
-        .output()
-        .await
-        .context("pactl not found")?;
+impl OwnedModules {
+    fn new() -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self {
+            tag: format!("{}-{stamp}", std::process::id()),
+            unconfirmed: None,
+        }
+    }
 
-    let id_str = String::from_utf8(output.stdout).context("pactl output not utf8")?;
-    let id: u32 = id_str
-        .trim()
-        .parse()
-        .with_context(|| format!("unexpected pactl output: {}", id_str.trim()))?;
+    async fn clean_up(&mut self) -> Result<()> {
+        let mut last_error = None;
+        for attempt in 0..CLEANUP_ATTEMPTS {
+            if attempt != 0 {
+                sleep(CLEANUP_RETRY).await;
+            }
+            match self.clean_up_once(attempt + 1 == CLEANUP_ATTEMPTS).await {
+                Ok(()) if self.unconfirmed.is_none() => return Ok(()),
+                Ok(()) => last_error = None,
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            anyhow!("could not verify whether a timed-out PipeWire load created a module")
+        }))
+    }
 
-    eprintln!("blackshark-gui: loaded PipeWire null sink '{name}' (module {id})");
-    Ok(id)
+    async fn clean_up_once(&mut self, final_attempt: bool) -> Result<()> {
+        let modules = pactl_list("modules").await?;
+        if let Some(part) = self.unconfirmed {
+            if modules.iter().any(|module| part.owns(module, &self.tag)) {
+                self.unconfirmed = None;
+            } else if !final_attempt {
+                return Ok(());
+            }
+        }
+        // Reverse creation order keeps each loopback ahead of its null sink. IDs are
+        // rediscovered by exact tag rather than reused after an audio server restart.
+        for part in PARTS.into_iter().rev() {
+            for module in modules.iter().filter(|module| part.owns(module, &self.tag)) {
+                let id = module["index"]
+                    .as_u64()
+                    .context("missing owned PipeWire module index")?;
+                pactl(&["unload-module", &id.to_string()]).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Create a loopback from `source` monitor to `sink` and return the module ID.
-pub async fn load_loopback(source_monitor: &str, sink: &str) -> Result<u32> {
-    let output = Command::new("pactl")
-        .args([
-            "load-module",
-            "module-loopback",
-            &format!("source={source_monitor}"),
-            &format!("sink={sink}"),
-            "latency_msec=1",
-        ])
-        .output()
-        .await
-        .context("pactl not found")?;
+impl Routing {
+    pub fn new(stopping: Arc<AtomicBool>) -> Self {
+        Self {
+            mix: 50,
+            streams: Vec::new(),
+            rules: BTreeMap::new(),
+            enabled: false,
+            graph: None,
+            pending_cleanup: None,
+            stopping,
+        }
+    }
 
-    let id_str = String::from_utf8(output.stdout).context("pactl output not utf8")?;
-    let id: u32 = id_str
-        .trim()
-        .parse()
-        .with_context(|| format!("unexpected pactl output: {}", id_str.trim()))?;
+    pub fn active(&self) -> bool {
+        self.graph.is_some()
+    }
 
-    eprintln!("blackshark-gui: loaded PipeWire loopback {source_monitor} -> {sink} (module {id})");
-    Ok(id)
-}
+    pub async fn handle(&mut self, request: RoutingRequest) -> Result<()> {
+        match request {
+            RoutingRequest::SetEnabled(enabled) => {
+                self.enabled = enabled;
+                if enabled {
+                    self.start().await?;
+                } else {
+                    self.shutdown().await?;
+                }
+            }
+            RoutingRequest::SetMix(mix) if mix != self.mix && self.check_routes().await? => {
+                apply_mix_volumes(mix).await?;
+                self.mix = mix;
+            }
+            RoutingRequest::SetRoute(id, route) => self.set_route(id, &route).await?,
+            RoutingRequest::RemoveRule(name) => {
+                self.rules.remove(&name);
+            }
+            RoutingRequest::Refresh if self.check_routes().await? => self.refresh_streams().await?,
+            RoutingRequest::TearDown => self.shutdown().await?,
+            RoutingRequest::Rebuild if self.enabled => {
+                self.shutdown().await?;
+                self.start().await?;
+            }
+            RoutingRequest::HeadsetConnection(true) if self.enabled => self.start().await?,
+            RoutingRequest::HeadsetConnection(false) => {
+                if let Some(graph) = &self.graph {
+                    if !pactl_list("sinks")
+                        .await?
+                        .iter()
+                        .any(|sink| sink["name"].as_str() == Some(&graph.target))
+                    {
+                        self.shutdown().await?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 
-/// Unload any leftover blackshark-game / blackshark-chat modules from a
-/// previous run. Called once at startup before creating new sinks.
-pub async fn cleanup_stale_sinks() {
-    let output = match Command::new("pactl")
-        .args(["list", "short", "modules"])
-        .output()
-        .await
-    {
-        Ok(o) => o,
-        Err(_) => return,
-    };
+    async fn start(&mut self) -> Result<()> {
+        if self.graph.is_some() {
+            return Ok(());
+        }
+        self.retry_cleanup().await?;
+        let sinks = pactl_list("sinks").await?;
+        let target = find_headset_sink(&sinks).context("No BlackShark playback sink found")?;
+        ensure!(
+            sinks
+                .iter()
+                .all(|sink| !matches!(sink["name"].as_str(), Some(GAME_SINK | CHAT_SINK))),
+            "The game or chat sink already exists. Close its owner before enabling routing"
+        );
+        let modules = OwnedModules::new();
+        let mut graph = Graph { target, modules };
+        if let Err(setup_error) = graph.set_up(self.mix, &self.stopping).await {
+            self.pending_cleanup = Some(graph.modules);
+            return match self.retry_cleanup().await {
+                Ok(()) => Err(setup_error),
+                Err(cleanup_error) => {
+                    Err(setup_error
+                        .context(format!("PipeWire cleanup incomplete. {cleanup_error:#}")))
+                }
+            };
+        }
+        self.graph = Some(graph);
+        self.refresh_streams().await
+    }
 
-    let stdout = match String::from_utf8(output.stdout) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
+    async fn refresh_streams(&mut self) -> Result<()> {
+        self.streams = list_sink_inputs(&pactl_list("sinks").await?).await?;
+        Ok(())
+    }
 
-    for line in stdout.lines() {
-        if line.contains("blackshark-game") || line.contains("blackshark-chat") {
-            if let Some(id_str) = line.split_whitespace().next() {
-                if let Ok(id) = id_str.parse::<u32>() {
-                    eprintln!("blackshark-gui: removing stale PipeWire module {id}");
-                    unload_module(id).await;
+    async fn set_route(&mut self, id: u32, route: &str) -> Result<()> {
+        if !self.check_routes().await? {
+            return Ok(());
+        }
+        let Some(graph) = &self.graph else {
+            return Ok(());
+        };
+        let inputs = list_sink_inputs(&pactl_list("sinks").await?).await?;
+        let input = inputs
+            .iter()
+            .find(|input| input.id == id)
+            .context("Audio stream has ended")?;
+        let sink = match route {
+            "game" => GAME_SINK,
+            "chat" => CHAT_SINK,
+            "" => &graph.target,
+            _ => bail!("Unknown audio route"),
+        };
+        if route.is_empty() {
+            move_sink_input(id, sink).await?;
+            self.rules.remove(&input.app_name);
+        } else {
+            for same_app in inputs
+                .iter()
+                .filter(|stream| stream.app_name == input.app_name)
+            {
+                move_sink_input(same_app.id, sink).await?;
+            }
+            self.rules.insert(input.app_name.clone(), route.to_owned());
+        }
+        self.refresh_streams().await
+    }
+
+    async fn check_routes(&mut self) -> Result<bool> {
+        let Some(graph) = &self.graph else {
+            return Ok(false);
+        };
+        match graph.verify_routes().await {
+            Ok(()) => Ok(true),
+            Err(verify_error) => {
+                match self.shutdown().await {
+                    Ok(()) => Err(verify_error),
+                    Err(cleanup_error) => Err(verify_error
+                        .context(format!("PipeWire cleanup incomplete. {cleanup_error:#}"))),
                 }
             }
         }
     }
-}
 
-/// Find the real ALSA sink name for the BlackShark V3 Pro headset.
-pub async fn find_headset_sink() -> Option<String> {
-    let output = Command::new("pactl")
-        .args(["list", "sinks", "short"])
-        .output()
-        .await
-        .ok()?;
-
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    for line in stdout.lines() {
-        let lower = line.to_lowercase();
-        if lower.contains("blackshark_v3") || lower.contains("blackshark v3") {
-            let name = line.split_whitespace().nth(1)?;
-            return Some(name.to_owned());
+    pub async fn shutdown(&mut self) -> Result<()> {
+        self.streams.clear();
+        let mut reroute = Ok(());
+        if let Some(graph) = self.graph.take() {
+            reroute = graph.return_active_streams().await;
+            self.pending_cleanup = Some(graph.modules);
         }
+        self.retry_cleanup().await?;
+        reroute
     }
-    None
+
+    async fn retry_cleanup(&mut self) -> Result<()> {
+        if let Some(modules) = &mut self.pending_cleanup {
+            modules.clean_up().await?;
+            self.pending_cleanup = None;
+        }
+        Ok(())
+    }
 }
 
-/// Unload a pactl module by ID.
-pub async fn unload_module(id: u32) {
-    let _ = Command::new("pactl")
-        .args(["unload-module", &id.to_string()])
-        .status()
-        .await;
+impl Graph {
+    async fn set_up(&mut self, mix: u8, stopping: &AtomicBool) -> Result<()> {
+        for part in PARTS {
+            ensure!(
+                !stopping.load(Ordering::Relaxed),
+                "PipeWire setup cancelled"
+            );
+            part.load(&self.target, &mut self.modules).await?;
+        }
+        self.verify_routes().await?;
+        ensure!(
+            !stopping.load(Ordering::Relaxed),
+            "PipeWire setup cancelled"
+        );
+        apply_mix_volumes(mix).await
+    }
+
+    async fn verify_routes(&self) -> Result<()> {
+        let sinks = pactl_list("sinks").await?;
+        ensure!(
+            [GAME_SINK, CHAT_SINK].iter().all(|&name| sinks
+                .iter()
+                .any(|sink| { sink["name"].as_str() == Some(name) && self.owns_sink(sink) })),
+            "The active game and chat sinks do not belong to this session"
+        );
+        let modules = pactl_list("modules").await?;
+        ensure!(
+            PARTS.iter().all(|part| modules
+                .iter()
+                .any(|module| part.owns(module, &self.modules.tag))),
+            "The game and chat audio paths are incomplete"
+        );
+        Ok(())
+    }
+
+    fn owns_sink(&self, sink: &Value) -> bool {
+        sink["properties"][OWNER_PROPERTY].as_str() == Some(&self.modules.tag)
+    }
+
+    async fn return_active_streams(&self) -> Result<()> {
+        let sinks = pactl_list("sinks").await?;
+        // Leave fallback decisions to the audio server when the device is absent.
+        if !sinks
+            .iter()
+            .any(|sink| sink["name"].as_str() == Some(&self.target))
+        {
+            return Ok(());
+        }
+        for stream in list_sink_inputs(&sinks).await? {
+            let name = match stream.route {
+                "game" => GAME_SINK,
+                "chat" => CHAT_SINK,
+                _ => continue,
+            };
+            if sinks
+                .iter()
+                .any(|sink| sink["name"].as_str() == Some(name) && self.owns_sink(sink))
+            {
+                move_sink_input(stream.id, &self.target).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Set sink volumes for a game/chat crossfader position.
-///
-/// mix = 0   -> game 0%,   chat 100%
-/// mix = 50  -> game 100%, chat 100%
-/// mix = 100 -> game 100%, chat 0%
-pub async fn apply_mix_volumes(mix: u8) {
+fn find_headset_sink(sinks: &[Value]) -> Option<String> {
+    sinks
+        .iter()
+        .filter_map(|sink| sink["name"].as_str())
+        .find(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("blackshark_v3") || lower.contains("blackshark v3")
+        })
+        .map(str::to_owned)
+}
+
+async fn list_sink_inputs(sinks: &[Value]) -> Result<Vec<SinkInput>> {
+    let inputs = pactl_list("sink-inputs").await?;
+    Ok(inputs
+        .iter()
+        .filter_map(|input| {
+            if input["client"].is_null() {
+                return None;
+            }
+            let id = u32::try_from(input["index"].as_u64()?).ok()?;
+            let name = &input["properties"];
+            let app_name = name["application.process.binary"]
+                .as_str()
+                .or_else(|| name["application.name"].as_str())
+                .unwrap_or("Unknown")
+                .to_owned();
+            let sink_id = input["sink"].as_u64();
+            let route = match sinks
+                .iter()
+                .find(|sink| sink["index"].as_u64() == sink_id)
+                .and_then(|sink| sink["name"].as_str())
+            {
+                Some(GAME_SINK) => "game",
+                Some(CHAT_SINK) => "chat",
+                _ => "",
+            };
+            Some(SinkInput {
+                id,
+                app_name,
+                route,
+            })
+        })
+        .collect())
+}
+
+async fn move_sink_input(id: u32, target: &str) -> Result<()> {
+    pactl(&["move-sink-input", &id.to_string(), target]).await?;
+    Ok(())
+}
+
+async fn apply_mix_volumes(mix: u8) -> Result<()> {
     let mix = mix.min(100);
-    let game_pct: u32 = if mix >= 50 { 100 } else { mix as u32 * 2 };
-    let chat_pct: u32 = if mix <= 50 {
-        100
-    } else {
-        (100 - mix as u32) * 2
-    };
+    let game_pct = mix.saturating_mul(2).min(100);
+    let chat_pct = (100 - mix).saturating_mul(2).min(100);
+    for (sink, pct) in [(GAME_SINK, game_pct), (CHAT_SINK, chat_pct)] {
+        pactl(&["set-sink-volume", sink, &format!("{pct}%")]).await?;
+    }
+    Ok(())
+}
 
-    for (sink, pct) in [("blackshark-game", game_pct), ("blackshark-chat", chat_pct)] {
-        let _ = Command::new("pactl")
-            .args(["set-sink-volume", sink, &format!("{pct}%")])
-            .status()
-            .await;
+async fn pactl_list(kind: &str) -> Result<Vec<Value>> {
+    let output = pactl(&["--format=json", "list", kind]).await?;
+    serde_json::from_slice(&output.stdout).with_context(|| format!("Invalid pactl {kind} response"))
+}
+
+async fn pactl(args: &[&str]) -> Result<Output> {
+    check_status(args, pactl_output(args).await?)
+}
+
+async fn pactl_output(args: &[&str]) -> Result<Output> {
+    let mut command = Command::new("pactl");
+    command.args(args).kill_on_drop(true);
+    timeout(PACTL_TIMEOUT, command.output())
+        .await
+        .with_context(|| format!("pactl {} timed out", args.join(" ")))?
+        .with_context(|| format!("Could not run pactl {}", args.join(" ")))
+}
+
+fn check_status(args: &[&str], output: Output) -> Result<Output> {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("pactl {} failed. {}", args.join(" "), stderr.trim());
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rollback_matches_the_module_part_and_exact_owner() {
+        let null_sink = json!({
+            "name": "module-null-sink",
+            "argument": "sink_name=blackshark-game sink_properties=\"device.description=BlackShark-Game blackshark.routing_owner=100-123\"",
+        });
+        let loopback = json!({
+            "name": "module-loopback",
+            "argument": "source=blackshark-game.monitor sink=alsa_fixture sink_input_properties=\"blackshark.routing_owner=100-123\"",
+        });
+        assert!(Part::GameSink.owns(&null_sink, "100-123"));
+        assert!(Part::GameLoopback.owns(&loopback, "100-123"));
+        assert!(!Part::GameSink.owns(&loopback, "100-123"));
+        assert!(!Part::ChatSink.owns(&null_sink, "100-123"));
+        assert!(!Part::GameSink.owns(&null_sink, "100-12"));
     }
 }

@@ -13,5 +13,4 @@ blackshark-client = { path = "../blackshark-client" }
 anyhow = "1"
 ksni = { version = "0.3", default-features = false, features = ["async-io"] }
 zbus = { version = "6", default-features = false, features = ["tokio"] }
-tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread", "sync"] }
-futures-util = "0.3"
+tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread", "sync", "process", "time"] }

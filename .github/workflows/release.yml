@@ -7,11 +7,12 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TARGET: x86_64-unknown-linux-gnu
 
 jobs:
   check:
     name: CI checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -28,35 +29,32 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-ubuntu24.04-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ubuntu24.04-cargo-
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig-dev libxkbcommon-dev libdbus-1-dev libudev-dev pkg-config
+          sudo apt-get install -y dbus-daemon libfontconfig-dev libxkbcommon-dev libdbus-1-dev libudev-dev pkg-config
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features
+        run: cargo clippy --locked --workspace --all-targets --all-features
         env:
           RUSTFLAGS: -D warnings
 
       - name: Test
-        run: cargo test --all
+        run: cargo test --locked --workspace
+
+      - name: Test packaging scripts in isolated fixtures
+        run: python3 tests/packaging.py
 
   build:
-    name: Build ${{ matrix.target }}
-    runs-on: ubuntu-latest
+    name: Build x86-64 release
+    runs-on: ubuntu-24.04
     needs: check
-
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            use_cross: false
 
     steps:
       - uses: actions/checkout@v4
@@ -64,7 +62,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ env.RELEASE_TARGET }}
 
       - name: Cache cargo registry and build artifacts
         uses: actions/cache@v4
@@ -73,53 +71,63 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ matrix.target }}-cargo-
+          key: ${{ runner.os }}-ubuntu24.04-${{ env.RELEASE_TARGET }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ubuntu24.04-${{ env.RELEASE_TARGET }}-cargo-
 
-      - name: Install system dependencies (x86_64 only)
-        if: matrix.use_cross == false
+      - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig-dev libxkbcommon-dev libdbus-1-dev libudev-dev pkg-config
 
-      - name: Install cross
-        if: matrix.use_cross == true
-        run: cargo install cross --locked
-
-      - name: Build (native)
-        if: matrix.use_cross == false
-        run: cargo build --release --all
-
-      - name: Build (cross)
-        if: matrix.use_cross == true
-        run: cross build --release --all --target ${{ matrix.target }}
+      - name: Build against the Ubuntu 24.04 ABI
+        run: cargo build --locked --release --workspace --target "$RELEASE_TARGET" --target-dir "$GITHUB_WORKSPACE/target"
 
       - name: Package binaries
         run: |
-          TARGET=${{ matrix.target }}
-          OUTDIR="blackshark-ctl-${GITHUB_REF_NAME}-${TARGET}"
-          mkdir -p "$OUTDIR"
+          outdir="blackshark-ctl-${GITHUB_REF_NAME}-${RELEASE_TARGET}"
+          mkdir -- "$outdir"
 
           for bin in blacksharkd blackshark-ctl blackshark-tray blackshark-gui; do
-            cp "target/$TARGET/release/${bin}" "$OUTDIR/" 2>/dev/null || \
-            cp "target/release/${bin}" "$OUTDIR/"
+            cp -- "target/$RELEASE_TARGET/release/$bin" "$outdir/"
           done
 
-          cp -r pkg "$OUTDIR/"
-          cp install.sh uninstall.sh "$OUTDIR/"
-
-          tar czf "${OUTDIR}.tar.gz" "$OUTDIR"
+          cp -r -- pkg assets "$outdir/"
+          cp -- install.sh uninstall.sh README.md LICENSE "$outdir/"
+          tar -czf "${outdir}.tar.gz" -- "$outdir"
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: blackshark-ctl-${{ github.ref_name }}-${{ matrix.target }}
-          path: blackshark-ctl-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          name: blackshark-ctl-${{ github.ref_name }}-${{ env.RELEASE_TARGET }}
+          path: blackshark-ctl-${{ github.ref_name }}-${{ env.RELEASE_TARGET }}.tar.gz
+          if-no-files-found: error
+
+  runtime-smoke:
+    name: Verify the release on Ubuntu 24.04
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    needs: build
+
+    steps:
+      - name: Install runtime and inspection tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends binutils ca-certificates dbus-daemon git libfontconfig1 libudev1 python3
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: blackshark-ctl-${{ github.ref_name }}-${{ env.RELEASE_TARGET }}
+          path: artifacts
+
+      - name: Check the unpacked release
+        run: python3 tests/check_release.py "artifacts/blackshark-ctl-${GITHUB_REF_NAME}-${RELEASE_TARGET}.tar.gz" "$GITHUB_REF_NAME"
 
   release:
     name: Create GitHub Release
-    runs-on: ubuntu-latest
-    needs: build
+    runs-on: ubuntu-24.04
+    needs: runtime-smoke
     permissions:
       contents: write
 

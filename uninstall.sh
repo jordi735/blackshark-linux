@@ -1,65 +1,81 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-# ---------------------------------------------------------------------------
-# blackshark-ctl uninstaller
-# Removes everything install.sh (or a manual install) put on the system.
-# Usage: ./uninstall.sh [--purge]
-#   --purge   also delete ~/.config/blackshark (your saved settings)
-# ---------------------------------------------------------------------------
+repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 1
+# shellcheck source=pkg/layout.sh
+source "$repo_dir/pkg/layout.sh"
 
-PURGE=false
-[[ "${1:-}" == "--purge" ]] && PURGE=true
-
-BINS=(blacksharkd blackshark-ctl blackshark-tray blackshark-gui)
-BIN_DIRS=("${HOME}/.local/bin" /usr/local/bin /usr/bin)
-
-BOLD='\033[1m'; NC='\033[0m'
-info() { echo -e "${BOLD}==> $*${NC}"; }
-
-info "Stopping services and processes"
-systemctl --user disable --now blacksharkd 2>/dev/null || true
-for bin in blackshark-tray blackshark-gui blacksharkd; do
-    pkill -x "$bin" 2>/dev/null || true
-done
-
-info "Removing user files"
-rm -fv "${HOME}/.config/systemd/user/blacksharkd.service" \
-       "${HOME}/.config/autostart/blackshark-tray.desktop" \
-       "${HOME}/.local/share/applications/blackshark-gui.desktop"
-systemctl --user daemon-reload 2>/dev/null || true
-systemctl --user reset-failed blacksharkd 2>/dev/null || true
-
-info "Removing binaries"
-need_sudo=()
-for dir in "${BIN_DIRS[@]}"; do
-    for bin in "${BINS[@]}"; do
-        f="${dir}/${bin}"
-        [[ -e "$f" ]] || continue
-        if [[ -w "$dir" ]]; then rm -fv "$f"; else need_sudo+=("$f"); fi
-    done
-done
-
-UDEV=/etc/udev/rules.d/99-blackshark.rules
-[[ -e "$UDEV" ]] && need_sudo+=("$UDEV")
-
-if (( ${#need_sudo[@]} )); then
-    info "Removing system files (requires sudo)"
-    sudo rm -fv "${need_sudo[@]}"
-    sudo udevadm control --reload-rules
+purge=false
+if (( $# == 1 )) && [[ "$1" == --purge ]]; then
+    purge=true
+elif (( $# != 0 )); then
+    printf 'Usage: %s [--purge]\n' "$0" >&2
+    exit 2
 fi
 
-if $PURGE; then
-    info "Removing config"
-    rm -rfv "${HOME}/.config/blackshark"
+failed=false
+incomplete() {
+    printf 'Uninstall incomplete: %s\n' "$*" >&2
+    failed=true
+}
+
+if packaged_file "$unit_path" "$repo_dir/pkg/blacksharkd.service"; then
+    if ! fragment=$(systemctl --user show --property=FragmentPath --value blacksharkd.service); then
+        incomplete "could not verify the installed user service"
+    elif [[ -n "$fragment" && "$fragment" != "$unit_path" ]]; then
+        incomplete "another BlackShark user service is loaded from $fragment"
+    elif ! systemctl --user disable --now blacksharkd.service; then
+        incomplete "could not disable and stop the installed BlackShark service"
+    else
+        for bin in "${blackshark_bins[@]}"; do
+            path="$bin_dir/$bin"
+            [[ -e "$path" || -L "$path" ]] || continue
+            if matches_install_manifest "$path" "$bin" || {
+                [[ ! -e "$install_manifest" && ! -L "$install_manifest" && ! -f "$repo_dir/Cargo.toml" ]] &&
+                    packaged_file "$path" "$repo_dir/$bin"
+            }; then
+                rm -- "$path" || incomplete "could not remove $path"
+            else
+                printf 'Preserved unmanaged or unverifiable binary %s\n' "$path"
+            fi
+        done
+
+        rule_path="$udev_dir/99-blackshark.rules"
+        if matches_install_manifest "$rule_path" udev; then
+            if sudo rm -- "$rule_path"; then
+                sudo udevadm control --reload-rules || incomplete "could not reload udev rules"
+            else
+                incomplete "could not remove $rule_path"
+            fi
+        elif [[ -e "$rule_path" || -L "$rule_path" ]]; then
+            printf 'Preserved unmanaged or modified udev rule %s\n' "$rule_path"
+        fi
+
+        # Keep the disabled unit as the ownership marker if cleanup needs to be retried.
+        if ! $failed; then
+            rm -- "$unit_path" || incomplete "could not remove $unit_path"
+            if [[ -f "$install_manifest" && ! -L "$install_manifest" ]]; then
+                rm -- "$install_manifest" || incomplete "could not remove $install_manifest"
+            fi
+            systemctl --user daemon-reload || incomplete "could not reload the user service manager"
+        fi
+    fi
+elif [[ -e "$unit_path" || -L "$unit_path" ]]; then
+    printf 'Preserved customized user service and binaries at %s and %s\n' "$unit_path" "$bin_dir"
 else
-    [[ -d "${HOME}/.config/blackshark" ]] && \
-        echo "Kept ${HOME}/.config/blackshark (run with --purge to delete)."
+    printf 'No packaged user service found at %s\n' "$unit_path"
 fi
 
-echo
-echo "Uninstalled. To reinstall: ./install.sh, then unplug and re-plug the dongle."
-for bin in "${BINS[@]}"; do
-    command -v "$bin" >/dev/null 2>&1 && echo "warning: $bin still found at $(command -v "$bin")"
-done
-exit 0
+settings="$config_dir/blackshark/config.toml"
+if [[ -e "$settings" || -L "$settings" ]]; then
+    if $purge && ! $failed; then
+        rm -- "$settings" || incomplete "could not remove $settings"
+    else
+        printf 'Kept %s. Use --purge to remove it.\n' "$settings"
+    fi
+fi
+
+if $failed; then
+    exit 1
+fi
+printf 'Uninstall finished.\n'
