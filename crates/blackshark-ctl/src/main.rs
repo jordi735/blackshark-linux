@@ -35,7 +35,7 @@ enum Command {
     Battery,
     /// Set Active Noise Cancellation
     Anc {
-        #[arg(value_name = "on|off", value_parser = parse_bool)]
+        #[arg(value_name = "on|off", action = clap::ArgAction::Set, value_parser = parse_bool)]
         enabled: bool,
         /// ANC strength level (1–4)
         #[arg(value_name = "LEVEL", default_value = "4",
@@ -221,6 +221,63 @@ async fn cmd_monitor(connection: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn anc_requires_a_positional_value_and_defaults_to_level_four() {
+        let parsed = Cli::try_parse_from(["blackshark-ctl", "anc", "on"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Anc {
+                enabled: true,
+                level: 4
+            }
+        ));
+
+        let Err(missing) = Cli::try_parse_from(["blackshark-ctl", "anc"]) else {
+            panic!("an ANC value is required");
+        };
+        assert_eq!(missing.kind(), ErrorKind::MissingRequiredArgument);
+
+        let Err(help) = Cli::try_parse_from(["blackshark-ctl", "anc", "--help"]) else {
+            panic!("ANC help should be displayed");
+        };
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        assert!(help.to_string().contains("anc <on|off> [LEVEL]"));
+    }
+
+    #[test]
+    fn anc_accepts_boolean_aliases_and_valid_levels() {
+        for (value, expected, level) in [
+            ("off", false, 1),
+            ("true", true, 2),
+            ("false", false, 2),
+            ("1", true, 3),
+            ("0", false, 4),
+        ] {
+            let level_arg = level.to_string();
+            let parsed = Cli::try_parse_from(["blackshark-ctl", "anc", value, &level_arg]).unwrap();
+            let Command::Anc {
+                enabled,
+                level: parsed_level,
+            } = parsed.command
+            else {
+                panic!("expected the ANC subcommand");
+            };
+            assert_eq!(enabled, expected);
+            assert_eq!(parsed_level, level);
+        }
+    }
+
+    #[test]
+    fn anc_rejects_an_invalid_value_or_level() {
+        for (value, level) in [("maybe", "1"), ("on", "0"), ("off", "5")] {
+            let Err(error) = Cli::try_parse_from(["blackshark-ctl", "anc", value, level]) else {
+                panic!("invalid ANC arguments should fail");
+            };
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        }
+    }
 
     #[test]
     fn status_accepts_the_explicit_json_flag() {
