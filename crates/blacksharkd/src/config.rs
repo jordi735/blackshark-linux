@@ -108,6 +108,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_configs_round_trip_via_xdg_directory() -> Result<()> {
+        const CHILD_CONFIG_HOME: &str = "BLACKSHARK_TEST_LEGACY_CONFIG_HOME";
+        let Some(config_home) = std::env::var_os(CHILD_CONFIG_HOME) else {
+            // Give the child a private config directory without changing the environment of other tests.
+            let directory = tempfile::tempdir()?;
+            let config_home = directory.path().canonicalize()?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "config::tests::legacy_configs_round_trip_via_xdg_directory",
+                ])
+                .env(CHILD_CONFIG_HOME, &config_home)
+                .env("XDG_CONFIG_HOME", &config_home)
+                .output()?;
+
+            ensure!(
+                output.status.success() && config_home.join("blackshark/config.toml").is_file(),
+                "legacy config child test failed ({}):\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return Ok(());
+        };
+
+        let directory = PathBuf::from(config_home).join("blackshark");
+        let path = directory.join("config.toml");
+        assert_eq!(config_path()?, path);
+        fs::create_dir(&directory)?;
+
+        let values = |config: &Config| {
+            (
+                config.sidetone,
+                config.eq_preset,
+                config.anc_enabled,
+                config.anc_level,
+                config.power_savings_minutes,
+            )
+        };
+        let full = concat!(
+            "sidetone = 15\n",
+            "eq_preset = 4\n",
+            "anc_enabled = true\n",
+            "anc_level = 3\n",
+            "power_savings_minutes = 45\n",
+        );
+        let partial = "sidetone = 8\neq_preset = 0\n";
+        for (contents, expected) in [(full, (15, 4, true, 3, 45)), (partial, (8, 0, false, 1, 0))] {
+            fs::write(&path, contents)?;
+            let config = load()?;
+            assert_eq!(values(&config), expected);
+            save(&config)?;
+            assert_eq!(values(&load()?), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn failed_write_preserves_the_previous_config() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("config.toml");
