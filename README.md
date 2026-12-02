@@ -28,8 +28,8 @@ tested on Arch/CachyOS (KDE, Wayland).
    ```
 3. Review the setup choices and confirm. Replug the dongle after installing the udev rule.
 
-To build from source, clone the repo and install [Rust](https://rustup.rs), Python 3,
-`pkg-config`, and development packages for fontconfig, xkbcommon, D-Bus, and udev. On
+To build from source, clone the repo and install stable [Rust](https://rustup.rs) 1.95 or newer,
+Python 3, `pkg-config`, and development packages for fontconfig, xkbcommon, D-Bus, and udev. On
 Ubuntu 24.04 the build packages are `libfontconfig-dev`, `libxkbcommon-dev`,
 `libdbus-1-dev`, and `libudev-dev`. Run `./install.sh` as your regular user.
 

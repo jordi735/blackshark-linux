@@ -9,7 +9,7 @@
 
 ## Build, Test, and Development Commands
 
-Use stable Rust with `rustfmt` and `clippy`. On Debian or Ubuntu, install `libfontconfig-dev libxkbcommon-dev libdbus-1-dev libudev-dev pkg-config`, plus `dbus-daemon` and Python 3 for tests.
+Use stable Rust 1.95 or newer with `rustfmt` and `clippy`. On Debian or Ubuntu, install `libfontconfig-dev libxkbcommon-dev libdbus-1-dev libudev-dev pkg-config`, plus `dbus-daemon` and Python 3 for tests.
 
 - `cargo build --locked --workspace` builds the Rust workspace.
 - `cargo fmt --all -- --check` checks formatting. Run `cargo fmt --all` to apply it.
