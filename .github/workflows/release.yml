@@ -91,7 +91,7 @@ jobs:
             cp -- "target/$RELEASE_TARGET/release/$bin" "$outdir/"
           done
 
-          cp -r -- pkg assets "$outdir/"
+          cp -r -- pkg assets docs "$outdir/"
           cp -- install.sh uninstall.sh README.md LICENSE "$outdir/"
           tar -czf "${outdir}.tar.gz" -- "$outdir"
 

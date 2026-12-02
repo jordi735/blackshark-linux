@@ -84,7 +84,10 @@ def check_bundle(archive, tag):
         bundle = Path(stage) / bundle_name
         for name in (
             "README.md", "LICENSE", "pkg/blacksharkd.service", "pkg/99-blackshark.rules",
-            "pkg/layout.sh", "pkg/cargo-executables.py",
+            "pkg/layout.sh", "pkg/cargo-executables.py", "pkg/blackshark-gui.desktop",
+            "pkg/blackshark-tray.desktop",
+            "assets/Device_page.png", "assets/tray_icon.png", "docs/cli.md", "docs/desktop.md",
+            "docs/development.md", "docs/installation.md", "docs/kernel-module.md", "docs/troubleshooting.md",
         ):
             if not (bundle / name).is_file():
                 raise ValueError(f"Missing release file {name}")

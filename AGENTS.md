@@ -5,7 +5,7 @@
 - `crates/protocol` defines HID reports and headset commands. `crates/device` handles dongle discovery and HID I/O.
 - `crates/blacksharkd` owns the HID connection, persists settings, and exposes the session D-Bus API. Keep its interface in sync with the typed proxy in `crates/blackshark-client`.
 - `crates/blackshark-ctl`, `crates/blackshark-tray`, and `crates/blackshark-gui` are the front ends. The Slint layout is in `crates/blackshark-gui/ui/main.slint`.
-- `pkg/` contains service integration, desktop entries, and diagnostics. `assets/` holds README images. `kernel/` contains a separate PC-only C module for battery reporting.
+- `pkg/` contains service integration, desktop entries, and diagnostics. `docs/` holds the user and contributor guides, and `assets/` holds their images. `kernel/` contains a separate PC-only C module for battery reporting.
 
 ## Build, Test, and Development Commands
 
@@ -15,7 +15,7 @@ Use stable Rust 1.95 or newer with `rustfmt` and `clippy`. On Debian or Ubuntu, 
 - `cargo fmt --all -- --check` checks formatting. Run `cargo fmt --all` to apply it.
 - `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` runs the workspace lints.
 - `cargo test --locked --workspace` runs the Rust tests. `python3 tests/packaging.py` exercises setup and uninstall in isolated fixtures.
-- For a hardware smoke test, stop the running daemon, start `cargo run --locked -p blacksharkd` in a Linux session with the udev rule, and run `cargo run --locked -p blackshark-ctl -- status` in another terminal.
+- Follow the [hardware smoke test](docs/development.md#smoke-test-in-a-linux-desktop-session) to check a source build in a Linux user session.
 - `(cd kernel && make)` builds the kernel module with LLVM and matching kernel headers.
 
 ## Coding Style & Naming Conventions
